@@ -7,7 +7,7 @@
 
 const uint8_t PIN_SDA = 4;
 const uint8_t PIN_SCL = 13;
-const int GPS_RX_PIN = 34;  // exposed input-only GPIO; connect GPS TX here
+const int GPS_RX_PIN = 36;  // exposed input-only GPIO; connect GPS TX here
 // The scanner found 0x2C: this is a QMC5883P, not the older QMC5883L (0x0D).
 const uint8_t QMC_ADDR = 0x2C;
 
@@ -137,26 +137,29 @@ void drawReadout() {
   u8g2.drawStr(72, 61, compassAvailable ? name : "--");
 
   u8g2.setFont(u8g2_font_6x10_tf);
+  char satLine[24];
+  if (gps.satellites.isValid()) {
+    snprintf(satLine, sizeof(satLine), "SAT %u", (unsigned)gps.satellites.value());
+  } else {
+    snprintf(satLine, sizeof(satLine), "SAT --");
+  }
   if (gps.location.isValid() && gps.location.age() < 3000) {
     u8g2.drawStr(160, 12, "GPS FIX");
     char line[24];
     if (gps.speed.isValid()) {
-      snprintf(line, sizeof(line), "%.1f km/h", gps.speed.kmph());
+      // Suppress low-speed GPS drift while stationary.
+      float speedKmph = gps.speed.kmph();
+      if (speedKmph < 3.0f) speedKmph = 0.0f;
+      snprintf(line, sizeof(line), "%.1f km/h", speedKmph);
       u8g2.drawStr(160, 29, line);
     } else {
       u8g2.drawStr(160, 29, "--.- km/h");
     }
-    // COG is useful when moving; it reports travel direction, not body orientation.
-    if (gps.course.isValid() && gps.speed.isValid() && gps.speed.kmph() >= 3.0) {
-      snprintf(line, sizeof(line), "COG %03d", (int)lround(gps.course.deg()) % 360);
-      u8g2.drawStr(160, 46, line);
-    } else {
-      u8g2.drawStr(160, 46, "COG --");
-    }
+    u8g2.drawStr(160, 46, satLine);
   } else {
     u8g2.drawStr(160, 12, "GPS NO FIX");
     u8g2.drawStr(160, 29, "Waiting...");
-    u8g2.drawStr(160, 46, "COG --");
+    u8g2.drawStr(160, 46, satLine);
   }
 }
 
@@ -173,11 +176,15 @@ void setup() {
   Serial.printf("QMC init: %s\n", compassAvailable ? "ACK" : "NO ACK");
   // GPS output is NMEA at 9600 baud; receive-only is sufficient.
   GPSSerial.begin(9600, SERIAL_8N1, GPS_RX_PIN, -1);
-  Serial.println("GPS UART RX on GPIO34 at 9600 baud; waiting for NMEA/fix");
+  Serial.printf("GPS UART RX on GPIO%d at 9600 baud; waiting for NMEA/fix\n", GPS_RX_PIN);
 }
 
 void loop() {
-  while (GPSSerial.available()) gps.encode(GPSSerial.read());
+while (GPSSerial.available()) {
+  char c = (char)GPSSerial.read();
+  Serial.write(c);       // print raw GPS data
+  gps.encode(c);
+}
 
   uint32_t now = millis();
   if (now - lastMagRead >= 50) {
