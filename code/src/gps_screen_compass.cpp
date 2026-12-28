@@ -10,6 +10,12 @@ const uint8_t PIN_SCL = 13;
 const int GPS_RX_PIN = 36;  // exposed input-only GPIO; connect GPS TX here
 // The scanner found 0x2C: this is a QMC5883P, not the older QMC5883L (0x0D).
 const uint8_t QMC_ADDR = 0x2C;
+const uint8_t CARDKB_ADDR = 0x5F;
+const size_t MESSAGE_MAX = 280;
+char typedMessage[MESSAGE_MAX + 1] = "";
+char commandPrefix[4] = "";
+uint8_t commandLength = 0;
+uint32_t lastKeyRead = 0;
 
 U8G2_SH1122_256X64_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, PIN_SCL, PIN_SDA);
 HardwareSerial GPSSerial(2);
@@ -28,6 +34,9 @@ const float MAG_SCALE_X = 1.0f;
 const float MAG_SCALE_Y = 1.0f;
 
 bool compassAvailable = false;
+bool keyboardAvailable = false;
+bool textScreen = false;
+bool capsLock = false;
 float headingDeg = 0.0f;
 uint32_t lastMagRead = 0;
 uint32_t lastDraw = 0;
@@ -42,7 +51,9 @@ bool qmcWrite(uint8_t reg, uint8_t value) {
 bool qmcReadRaw(int16_t &x, int16_t &y) {
   Wire.beginTransmission(QMC_ADDR);
   Wire.write(0x01);  // QMC5883P X LSB through Z MSB
-  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(QMC_ADDR, (uint8_t)6) != 6) return false;
+  // Use a STOP between selecting the register and reading it; this is more
+  // tolerant of long breadboard wiring than a repeated-start transaction.
+  if (Wire.endTransmission() != 0 || Wire.requestFrom(QMC_ADDR, (uint8_t)6) != 6) return false;
   uint8_t xl = Wire.read(), xh = Wire.read();
   uint8_t yl = Wire.read(), yh = Wire.read();
   Wire.read(); Wire.read();  // Z is not needed for a level, 2D compass
@@ -56,6 +67,7 @@ void scanI2C() {
   for (uint8_t address = 1; address < 127; ++address) {
     Wire.beginTransmission(address);
     if (Wire.endTransmission() == 0) {
+      if (address == CARDKB_ADDR) keyboardAvailable = true;
       Serial.printf("  found 0x%02X%s\n", address,
                     address == QMC_ADDR ? " (QMC5883P expected)" :
                     address == 0x3C ? " (OLED expected)" : "");
@@ -67,7 +79,7 @@ bool initQMC() {
   // QMC5883P chip ID is 0x80 at register 0x00.
   Wire.beginTransmission(QMC_ADDR);
   Wire.write(0x00);
-  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(QMC_ADDR, (uint8_t)1) != 1) return false;
+  if (Wire.endTransmission() != 0 || Wire.requestFrom(QMC_ADDR, (uint8_t)1) != 1) return false;
   if (Wire.read() != 0x80) return false;
 
   // Datasheet setup: axis signs, set/reset on with +/-8 G range, continuous 200 Hz.
@@ -124,7 +136,10 @@ void drawReadout() {
   const char *name = names[((degrees + 22) / 45) % 8];
 
   u8g2.setFont(u8g2_font_6x10_tf);
-  u8g2.drawStr(72, 12, compassAvailable ? "MAG HEADING" : "COMPASS ERROR");
+  u8g2.drawFrame(72, 1, 84, 14);
+  char preview[16];
+  snprintf(preview, sizeof(preview), "%.13s", typedMessage[0] ? typedMessage : "Type text");
+  u8g2.drawStr(75, 12, preview);
   char text[4];
   snprintf(text, sizeof(text), "%03d", degrees);
   u8g2.setFont(u8g2_font_logisoso24_tn);
@@ -146,14 +161,16 @@ void drawReadout() {
   if (gps.location.isValid() && gps.location.age() < 3000) {
     u8g2.drawStr(160, 12, "GPS FIX");
     char line[24];
-    if (gps.speed.isValid()) {
+    // TinyGPSPlus keeps its previous value after the source sentence stops.
+    // Only display speed when a fresh RMC/VTG update arrived recently.
+    if (gps.speed.isValid() && gps.speed.age() < 3000) {
       // Suppress low-speed GPS drift while stationary.
       float speedKmph = gps.speed.kmph();
       if (speedKmph < 3.0f) speedKmph = 0.0f;
       snprintf(line, sizeof(line), "%.1f km/h", speedKmph);
       u8g2.drawStr(160, 29, line);
     } else {
-      u8g2.drawStr(160, 29, "--.- km/h");
+      u8g2.drawStr(160, 29, "SPD --.-");
     }
     u8g2.drawStr(160, 46, satLine);
   } else {
@@ -163,10 +180,83 @@ void drawReadout() {
   }
 }
 
+void appendChar(char c) {
+  size_t len = strlen(typedMessage);
+  if (len < MESSAGE_MAX) { typedMessage[len] = c; typedMessage[len + 1] = '\0'; }
+}
+
+void processKeyboardByte(uint8_t key) {
+  if (key == 0) return;
+  Serial.printf("KB key: 0x%02X '%c'\n", key, (key >= 32 && key <= 126) ? key : '.');
+  if (key == 0x0A) {  // Enter confirms command, or is ordinary message newline.
+    size_t messageLen = strlen(typedMessage);
+    bool atLineStart = messageLen == 0 || typedMessage[messageLen - 1] == '\n';
+    bool toggleCommand = commandLength == 3 &&
+        (memcmp(commandPrefix, "123", 3) == 0 || memcmp(commandPrefix, "!@#", 3) == 0);
+    if (atLineStart && toggleCommand) {
+      textScreen = !textScreen;
+      Serial.printf("123 command: text screen %s\n", textScreen ? "ON" : "OFF");
+      commandLength = 0;
+    } else {
+      for (uint8_t i = 0; i < commandLength; ++i) appendChar(commandPrefix[i]);
+      commandLength = 0;
+      appendChar('\n');
+    }
+    return;
+  }
+  if (commandLength) {
+    const char *target = (commandPrefix[0] == '!') ? "!@#" : "123";
+    if (commandLength < 3 && key == (uint8_t)target[commandLength]) {
+      commandPrefix[commandLength++] = (char)key;
+      commandPrefix[commandLength] = '\0';
+      return;
+    }
+    for (uint8_t i = 0; i < commandLength; ++i) appendChar(commandPrefix[i]);
+    commandLength = 0;
+  }
+  size_t messageLen = strlen(typedMessage);
+  bool atLineStart = messageLen == 0 || typedMessage[messageLen - 1] == '\n';
+  if ((key == '1' || key == '!') && atLineStart) {
+    commandPrefix[0] = (char)key;
+    commandLength = 1;
+    return;
+  }
+  if (key == 0x08) {
+    size_t n = strlen(typedMessage);
+    if (n) typedMessage[n - 1] = '\0';
+  } else if (key == 0x20 || (key >= 0x21 && key <= 0x7E)) {
+    appendChar(capsLock ? (char)toupper(key) : (char)key);
+  }
+}
+
+void pollKeyboard() {
+  if (!keyboardAvailable || millis() - lastKeyRead < 25) return;
+  lastKeyRead = millis();
+  if (Wire.requestFrom(CARDKB_ADDR, (uint8_t)1) != 1 || !Wire.available()) return;
+  processKeyboardByte(Wire.read());
+}
+
+void drawTextScreen() {
+  u8g2.setFont(u8g2_font_6x10_tf);
+  const int cols = 42, rows = 7;
+  int col = 0, row = 0;
+  size_t len = strlen(typedMessage);
+  size_t start = len > (size_t)(cols * rows) ? len - cols * rows : 0;
+  for (size_t i = start; i < len && row < rows; ++i) {
+    char one[2] = {typedMessage[i], 0};
+    if (typedMessage[i] == '\n' || col >= cols) { row++; col = 0; if (typedMessage[i] == '\n') continue; }
+    if (row >= rows) break;
+    u8g2.drawStr(col * 6, 9 + row * 8, one);
+    col++;
+  }
+  if (row < rows && col < cols) u8g2.drawStr(col * 6, 9 + row * 8, "_");
+}
+
 void setup() {
   Serial.begin(115200);
   Wire.begin(PIN_SDA, PIN_SCL);
-  Wire.setClock(400000);
+  // Breadboard jumpers and multiple I2C modules are more reliable at 100 kHz.
+  Wire.setClock(100000);
 
   u8g2.setI2CAddress(0x3C * 2);
   u8g2.begin();
@@ -187,6 +277,7 @@ while (GPSSerial.available()) {
 }
 
   uint32_t now = millis();
+  pollKeyboard();
   if (now - lastMagRead >= 50) {
     lastMagRead = now;
     float measured;
@@ -201,8 +292,8 @@ while (GPSSerial.available()) {
   if (now - lastDraw >= 250) {
     lastDraw = now;
     u8g2.clearBuffer();
-    drawDial(headingDeg);
-    drawReadout();
+    if (textScreen) drawTextScreen();
+    else { drawDial(headingDeg); drawReadout(); }
     u8g2.sendBuffer();
   }
 }
