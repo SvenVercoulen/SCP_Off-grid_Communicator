@@ -10,6 +10,7 @@ const uint8_t PIN_SCL = 13;
 const int GPS_RX_PIN = 36;  // exposed input-only GPIO; connect GPS TX here
 // The scanner found 0x2C: this is a QMC5883P, not the older QMC5883L (0x0D).
 const uint8_t QMC_ADDR = 0x2C;
+uint8_t mpuAddress = 0x68;
 const uint8_t CARDKB_ADDR = 0x5F;
 const size_t MESSAGE_MAX = 280;
 char typedMessage[MESSAGE_MAX + 1] = "";
@@ -34,11 +35,14 @@ const float MAG_SCALE_X = 1.0f;
 const float MAG_SCALE_Y = 1.0f;
 
 bool compassAvailable = false;
+bool mpuAvailable = false;
+bool machineUpright = true;
 bool keyboardAvailable = false;
 bool textScreen = false;
 bool capsLock = false;
 float headingDeg = 0.0f;
 uint32_t lastMagRead = 0;
+uint32_t lastMpuRead = 0;
 uint32_t lastDraw = 0;
 
 bool qmcWrite(uint8_t reg, uint8_t value) {
@@ -102,6 +106,43 @@ bool readCompass(float &heading) {
   return true;
 }
 
+bool mpuWrite(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(mpuAddress);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool initMPU() {
+  // AD0 low selects 0x68; AD0 high selects 0x69. Probe both addresses.
+  Wire.beginTransmission(0x68);
+  if (Wire.endTransmission() == 0) {
+    mpuAddress = 0x68;
+  } else {
+    Wire.beginTransmission(0x69);
+    if (Wire.endTransmission() != 0) return false;
+    mpuAddress = 0x69;
+  }
+  // Wake the MPU-6050 and select the +/-2 g accelerometer range.
+  if (!mpuWrite(0x6B, 0x00)) return false;
+  delay(10);
+  return mpuWrite(0x1C, 0x00);
+}
+
+bool readMachineOrientation(bool &upright) {
+  Wire.beginTransmission(mpuAddress);
+  Wire.write(0x3B);  // ACCEL_XOUT_H
+  if (Wire.endTransmission() != 0 || Wire.requestFrom(mpuAddress, (uint8_t)6) != 6) return false;
+  int16_t ax = (int16_t)((uint16_t)Wire.read() << 8 | Wire.read());
+  int16_t ay = (int16_t)((uint16_t)Wire.read() << 8 | Wire.read());
+  Wire.read(); Wire.read();  // Z is perpendicular to the module board
+
+  // Mount the MPU with its Y axis parallel to the device's long (top-to-bottom) edge.
+  // Gravity then falls mostly on Y when upright and mostly on X when on its side.
+  upright = abs((int)ay) >= abs((int)ax);
+  return true;
+}
+
 void polar(float angle, float r, int &x, int &y) {
   float a = angle * DEG_TO_RAD;
   x = CX + lroundf(r * sinf(a));
@@ -138,7 +179,7 @@ void drawReadout() {
   u8g2.setFont(u8g2_font_6x10_tf);
   u8g2.drawFrame(72, 1, 84, 14);
   char preview[16];
-  snprintf(preview, sizeof(preview), "%.13s", typedMessage[0] ? typedMessage : "Type text");
+
   u8g2.drawStr(75, 12, preview);
   char text[4];
   snprintf(text, sizeof(text), "%03d", degrees);
@@ -175,9 +216,10 @@ void drawReadout() {
     u8g2.drawStr(160, 46, satLine);
   } else {
     u8g2.drawStr(160, 12, "GPS NO FIX");
-    u8g2.drawStr(160, 29, "Waiting...");
+    u8g2.drawStr(160, 29, "SPD --.-");
     u8g2.drawStr(160, 46, satLine);
   }
+  u8g2.drawStr(160, 61, mpuAvailable ? (machineUpright ? "UPRIGHT" : "ON SIDE") : "IMU OFFLINE");
 }
 
 void appendChar(char c) {
@@ -238,7 +280,7 @@ void pollKeyboard() {
 
 void drawTextScreen() {
   u8g2.setFont(u8g2_font_6x10_tf);
-  const int cols = 42, rows = 7;
+  const int cols = 42, rows = 6;
   int col = 0, row = 0;
   size_t len = strlen(typedMessage);
   size_t start = len > (size_t)(cols * rows) ? len - cols * rows : 0;
@@ -250,6 +292,7 @@ void drawTextScreen() {
     col++;
   }
   if (row < rows && col < cols) u8g2.drawStr(col * 6, 9 + row * 8, "_");
+  u8g2.drawStr(0, 63, mpuAvailable ? (machineUpright ? "UPRIGHT" : "ON SIDE") : "IMU OFFLINE");
 }
 
 void setup() {
@@ -264,6 +307,9 @@ void setup() {
   scanI2C();
   compassAvailable = initQMC();
   Serial.printf("QMC init: %s\n", compassAvailable ? "ACK" : "NO ACK");
+  mpuAvailable = initMPU();
+  if (mpuAvailable) Serial.printf("MPU-6050 init: ACK at 0x%02X\n", mpuAddress);
+  else Serial.println("MPU-6050 init: NO ACK at 0x68 or 0x69");
   // GPS output is NMEA at 9600 baud; receive-only is sufficient.
   GPSSerial.begin(9600, SERIAL_8N1, GPS_RX_PIN, -1);
   Serial.printf("GPS UART RX on GPIO%d at 9600 baud; waiting for NMEA/fix\n", GPS_RX_PIN);
@@ -287,6 +333,16 @@ while (GPSSerial.available()) {
     } else {
       if (compassAvailable) Serial.println("QMC read failed");
       compassAvailable = false;
+    }
+  }
+  if (now - lastMpuRead >= 100) {
+    lastMpuRead = now;
+    bool upright;
+    if (readMachineOrientation(upright)) {
+      machineUpright = upright;
+      mpuAvailable = true;
+    } else {
+      mpuAvailable = false;
     }
   }
   if (now - lastDraw >= 250) {
